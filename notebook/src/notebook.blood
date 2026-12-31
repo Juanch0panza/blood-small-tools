@@ -1,0 +1,354 @@
+namespace notebook
+// notebook: number a folder of notes and find the current one fast.
+// It reads the folder you name and writes one file, the index. No network, no other programs.
+struct Stop { why: str, code: u8 = 1u8 }
+const NAME: str = "INDEX-NUMBERED.md"
+const TITLE: str = "# Numbered Index"
+const WHAT: str = "Oldest to newest. A higher number is newer. Superseded notes are history: follow Supersedes to the current one. Numbers can shift when this is rebuilt, the 12 letters and digits are the note's fingerprint."
+const HELP: str = "notebook: number a folder of notes and find the current one fast\n  notebook NOTES [--index FILE] [--skip FOLDER]... rebuild\n  notebook NOTES [--index FILE] search WORDS | show NUMBER | check\n"
+pub struct Row {
+  date: str, mtime: f64, path: str, title: str, source: str, hash: str, status: str, supersedes: str
+}
+const UNDATED: str = "9999-99-99"
+fn ws(c: u32) -> bool {
+  (c>=9 && c<=13) || (c>=28 && c<=32) || c==133 || c==160 || c==5760 || (c>=8192 && c<=8202) || c==8232 || c==8233 || c==8239 || c==8287 || c==12288
+}
+fn skip_ws(s: str, at: u64) -> u64 {
+  let p=at
+  while p<s.len() { let c=s.decode_char(p); if !ws(c.c) {break}; p+=c.len }
+  p
+}
+fn pytrim(s: str) -> str {
+  let lo=skip_ws(s,0)
+  let hi=lo
+  let p=lo
+  while p<s.len() {let c=s.decode_char(p);p+=c.len;if !ws(c.c) {hi=p}}
+  s[lo..hi].clone()
+}
+fn prefix_chars(s: str, n: u64) -> str {
+  let p=0u64
+  let count=0u64
+  while p<s.len() && count<n {p+=s.decode_char(p).len;count+=1}
+  s[0..p].clone()
+}
+// Python text-mode open(errors='ignore').read(4000): invalid UTF-8 discarded, universal newlines.
+fn head_text(bytes: [u8]) -> str {
+  let b=std.bytes.Bytes.new()
+  let i=0u64
+  let count=0u64
+  let cr=false
+  while i<bytes.len && count<4000 {
+    let c=bytes[i]
+    let n:u64=if c<128u8 {1} else if c>=194u8 && c<=223u8 {2} else if c>=224u8 && c<=239u8 {3} else if c>=240u8 && c<=244u8 {4} else {0}
+    if n==0 || i+n>bytes.len {i+=1;continue}
+    if n>1 {let v=try std.text.from_utf8_slice(bytes[i..i+n]); if !v.is_ok(){i+=1;continue}}
+    if cr {
+      b.push_byte(10u8);count+=1;cr=false
+      if c==10u8 {i+=n;continue}
+      if count>=4000 {break}
+    }
+    if c==13u8 {cr=true} else {b.push_bytes(bytes[i..i+n]);count+=1}
+    i+=n
+  }
+  if cr && count<4000 {b.push_byte(10u8)}
+  b.to_str() ?? ""
+}
+fn py_lines(s: str) -> Vec<str> {
+  let out: Vec<str>=[]
+  let start=0u64
+  let p=0u64
+  while p<s.len() {
+    let c=s.decode_char(p)
+    if c.c==10 || c.c==13 || c.c==11 || c.c==12 || (c.c>=28 && c.c<=30) || c.c==133 || c.c==8232 || c.c==8233 {
+      out.push(s[start..p].clone())
+      p+=c.len
+      if c.c==13 && p<s.len() && s.byte(p)==10u8 {p+=1}
+      start=p
+    } else {p+=c.len}
+  }
+  if start<s.len() {out.push(s[start..s.len()].clone())}
+  out
+}
+fn digits(s: str, p: u64, n:u64) -> bool {
+  if p+n>s.len() {return false}
+  for i in p..p+n {if s.byte(i)<48u8 || s.byte(i)>57u8 {return false}}
+  true
+}
+// Python 3.12 Unicode decimal sets, generated once from unicodedata 15.0.0.
+fn decimal_value(c:u32)->i64 {
+  if c>=48u32 && c<=57u32{return (c-48u32).to_i64()}
+  for z in [48u32,1632u32,1776u32,1984u32,2406u32,2534u32,2662u32,2790u32,2918u32,3046u32,3174u32,3302u32,3430u32,3558u32,3664u32,3792u32,3872u32,4160u32,4240u32,6112u32,6160u32,6470u32,6608u32,6784u32,6800u32,6992u32,7088u32,7232u32,7248u32,42528u32,43216u32,43264u32,43472u32,43504u32,43600u32,44016u32,65296u32,66720u32,68912u32,69734u32,69872u32,69942u32,70096u32,70384u32,70736u32,70864u32,71248u32,71360u32,71472u32,71904u32,72016u32,72784u32,73040u32,73120u32,73552u32,92768u32,92864u32,93008u32,120782u32,120792u32,120802u32,120812u32,120822u32,123200u32,123632u32,124144u32,125264u32,130032u32] {if c>=z && c<z+10u32{return (c-z).to_i64()}}
+  -1i64
+}
+fn decimal_end(s:str,p:u64,n:u64)->u64{
+  let at=p
+  for k in 0..n {
+    if at>=s.len(){return s.len()+1}
+    let d=s.decode_char(at)
+    if decimal_value(d.c)<0{return s.len()+1}
+    at+=d.len
+  }
+  at
+}
+fn match_at(s:str,p:u64,lit:str)->bool {
+  p+lit.len()<=s.len() && s.is_char_boundary(p) && s.is_char_boundary(p+lit.len()) && s[p..p+lit.len()]==lit
+}
+fn sep(s:str,p:u64)->u64 {
+  if p<s.len() && (s.byte(p)==45u8 || s.byte(p)==95u8) {p+1} else {p}
+}
+// A four-digit year from 2000 to 2099, ASCII digits only, like the reference's 20[0-9]{2}.
+fn year_at(s:str,p:u64)->bool {match_at(s,p,"20") && digits(s,p+2,2)}
+// Matches the reference's unanchored (20[0-9]{2})[-_]?(month)[-_]?(day) regex.
+fn date_in(s: str)->str {
+  let i=0u64
+  while i<s.len() {
+    if year_at(s,i){
+      let m=sep(s,i+4)
+      if digits(s,m,2){
+        let mv=(s.byte(m)-48u8).to_u64()*10+(s.byte(m+1)-48u8).to_u64()
+        let d=sep(s,m+2)
+        if mv>=1 && mv<=12 && d<s.len(){
+          let first=s.byte(d)
+          if first==49u8 || first==50u8 {
+            let end=decimal_end(s,d+1,1)
+            if end<=s.len(){return "${s[i..i+4]}-${s[m..m+2]}-${s[d..end]}"}
+          }else if digits(s,d,2){
+            let dv=(first-48u8).to_u64()*10+(s.byte(d+1)-48u8).to_u64()
+            if dv>=1 && dv<=31 {return "${s[i..i+4]}-${s[m..m+2]}-${s[d..d+2]}"}
+          }
+        }
+      }
+    }
+    i+=s.decode_char(i).len
+  }
+  ""
+}
+fn header_position(s:str,i:u64,field:str)->Option<u64> {
+  let j=if match_at(s,i,"# "){i+2}else{i}
+  if match_at(s,j,field){.Some(skip_ws(s,j+field.len()))} else {.None}
+}
+fn header_value(front:str,field:str)->str {
+  let p=0u64
+  while p<=front.len(){
+    if p==0 || front.byte(p-1)==10u8 {
+      if header_position(front,p,field) is .Some(j) {
+        if field=="Date:" {
+          if year_at(front,j) && match_at(front,j+4,"-") {
+            let m=decimal_end(front,j+5,2)
+            if m<=front.len() && match_at(front,m,"-"){
+              let end=decimal_end(front,m+1,2)
+              if end<=front.len() && (end==front.len() || (!std.text.is_alphanumeric(front.decode_char(end).c) && front.byte(end)!=95u8)){return front[j..end].clone()}
+            }
+          }
+        } else if field=="Status:" {
+          for status in ["current","superseded","historical"] {
+            if match_at(front,j,status){
+              let e=skip_ws(front,j+status.len())
+              // regex whitespace may backtrack at the first newline.
+              let tail=front[j+status.len()..e]
+              if e==front.len() || front.byte(e)==10u8 || tail.contains("\n"){return status.clone()}
+            }
+          }
+        } else {
+          let end=j
+          while end<front.len() && front.byte(end)!=10u8 {end+=front.decode_char(end).len}
+          if end>j {return front[j..end].clone()}
+          // Python's greedy whitespace may backtrack one non-newline scalar for (.+).
+          let begin=(if match_at(front,p,"# "){p+2}else{p})+field.len()
+          let cur=j
+          while cur>begin {
+            let prev=std.text.char_start_before(front,cur)
+            if front.byte(prev)!=10u8 {return front[prev..cur].clone()}
+            cur=prev
+          }
+        }
+      }
+    }
+    if p==front.len(){break}
+    p+=front.decode_char(p).len
+  }
+  ""
+}
+fn month_in(s:str)->str {
+  let months=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+  let i=0u64
+  while i<s.len() {
+    for m in 0..12 {
+      if match_at(s,i,months[m]){
+        let j=i+3
+        while j<s.len() && s.byte(j)>=97u8 && s.byte(j)<=122u8 {j+=1}
+        let d=skip_ws(s,j)
+        let first=decimal_end(s,d,1)
+        if d>j && first<=s.len(){
+          let second=decimal_end(s,first,1)
+          let e=if second<=s.len(){second}else{first}
+          let k=if match_at(s,e,","){e+1}else{e}
+          let y=skip_ws(s,k)
+          if y>k && year_at(s,y){
+            let month=if m+1<10{"0${m+1}"}else{"${m+1}"}
+            let daynum=if e==first{decimal_value(s.decode_char(d).c)}else{decimal_value(s.decode_char(d).c)*10+decimal_value(s.decode_char(first).c)}
+            let day=if daynum<10{"0$daynum"}else{"$daynum"}
+            return "${s[y..y+4]}-$month-$day"
+          }
+        }
+      }
+    }
+    i+=s.decode_char(i).len
+  }
+  ""
+}
+fn title_of(lines:Vec<str>)->str {
+  for line in lines {
+    let x=pytrim(line)
+    let t=if x.starts_with("# "){x[2..x.len()].clone()}else{x.clone()}
+    if x.is_empty() || x=="---" || t.starts_with("Date:") || t.starts_with("Status:") || t.starts_with("Supersedes:"){continue}
+    if x.starts_with("title: "){return std.text.trim_matches(pytrim(x[7..x.len()]),"\u{22}")}
+    if x.starts_with("#"){
+      let i=0u64
+      while i<x.len() && x.byte(i)==35u8 {i+=1}
+      return pytrim(x[i..x.len()])
+    }
+    return prefix_chars(x,80)
+  }
+  ""
+}
+pub fn make_row(path: str, mt: f64, bytes: [u8]) -> Row {
+  let head=head_text(bytes)
+  let lines=py_lines(head)
+  let title=title_of(lines)
+  let front=""
+  for i in 0..std.num.min(lines.len(),16u64) {
+    if i>0 {front.push("\n")}
+    front.push(lines[i])
+  }
+  let date=header_value(front,"Date:")
+  let source="header"
+  if date.is_empty(){date=date_in(path);source="path"}
+  if date.is_empty(){date=date_in(head);source="content"}
+  if date.is_empty(){date=month_in(head);source="content-month"}
+  if date.is_empty(){date=UNDATED;source="undated"}
+  let digest=std.enc.hex_32(std.crypto.sha256(bytes))
+  Row{date:move date,mtime:mt,path:path.clone(),title:move title,source:move source,hash:digest[0..12].clone(),status:header_value(front,"Status:"),supersedes:header_value(front,"Supersedes:")}
+}
+fn compare(a:Row,b:Row)->Ordering {
+  if a.date!=b.date{return std.text.cmp(a.date,b.date)}
+  if a.mtime<b.mtime{return .Less}
+  if a.mtime>b.mtime{return .Greater}
+  std.text.cmp(a.path,b.path)
+}
+pub fn sort_rows(mut rows: Vec<Row>) -> bool {
+  rows.sort_by(compare)
+  for pass in 0..rows.len()+1{
+    let positions: Map<str,u64>=Map.new()
+    for i in 0..rows.len(){positions.insert(rows[i].path.clone(),i)}
+    let changed=false
+    for i in 0..rows.len(){
+      let later=i
+      for pred in rows[i].supersedes.split("; "){
+        if positions.lookup(pred) is .Some(j) {
+          if j>later && rows[j].date==rows[i].date{later=j}
+        }
+      }
+      if later>i {
+        let removed=rows.remove(i) ?? rows[0].clone()
+        rows.insert(later,move removed) ?? return false
+        changed=true;break
+      }
+    }
+    if !changed{return true}
+  }
+  false
+}
+pub fn render(rows: Vec<Row>) -> str {
+  let out="$TITLE\n\n$WHAT\n\nTotal: ${rows.len()} records\n\n"
+  for i in 0..rows.len() {
+    let r=rows[i]
+    let no="";std.text.push_u64_pad_start(mut no,i+1,4,std.text.Char(48))
+    let date=if r.date==UNDATED{"UNDATED"}else{r.date.clone()}
+    out.push("$no | $date | ${r.source} | ${r.path} | ${r.title} | ${r.hash}")
+    if !r.status.is_empty(){out.push(" | Status: ${r.status}")}
+    if !r.supersedes.is_empty(){out.push(" | Supersedes: ${r.supersedes}")}
+    out.push("\n")
+  }
+  out
+}
+fn is_note(name:[u8])->bool{ends(name,".md")||ends(name,".txt")}
+fn ends(name:[u8],w:[u8])->bool{
+  if name.len<w.len{return false}
+  for i in 0..w.len{
+    let c=name[name.len-w.len+i]
+    if (if c>=65u8&&c<=90u8{c+32u8}else{c})!=w[i]{return false}
+  }
+  true
+}
+struct Found {rows:Vec<Row>,odd:u64}
+fn walk(root:str,rel:str,skip:Vec<str>,own:str,mut found:Found) needs {std.sys.Fs} fails {std.sys.IoError} {
+  let all=std.sys.Fs.list_lossless(if rel.is_empty(){root.clone()}else{"$root/$rel"})?
+  for name in all.invalid{if is_note(name){found.odd+=1}}
+  for e in all.entries{
+    let path=if rel.is_empty(){e.name.clone()}else{"$rel/${e.name}"}
+    if e.kind==std.sys.FileKind.Dir {
+      if !skip.contains(e.name)&&!skip.contains(path){walk(root,path,skip,own,mut found)?}
+    } else if e.kind==std.sys.FileKind.File && is_note(e.name) && e.name!=NAME {
+      let full="$root/$path"
+      if (std.sys.Fs.resolve(full) ?? "")==own{continue}
+      if path.contains("|")||path.contains("\n")||path.contains("\r"){found.odd+=1;continue}
+      let body=std.sys.Fs.read(full)?
+      let ns=std.sys.Fs.stat(full)?.modified.ns
+      let mt=(ns/1000000000i64).to_f64()+(ns%1000000000i64).to_f64()/1000000000.0
+      found.rows.push(make_row(path,mt,body))
+    }
+  }
+}
+fn count(n:u64)->str{if n==1{"1 note"}else{"$n notes"}}
+fn say(text:[u8]) needs {std.sys.Stdio}{let _=try std.sys.Stdio.write_out_or_broken_pipe(text)}
+fn rebuild(root:str,file:str,skip:Vec<str>)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {Stop}{
+  let old=try std.sys.Fs.read(file)
+  match old{
+    .Ok(raw)=>{
+      let n=TITLE.len()
+      if !(raw.len()>n && std.bytes.find(raw,0,n,TITLE)==0 && raw[n]==10u8){fail Stop{why:"that file is not a notebook index, so I left it alone"}}
+    }
+    .Err(e)=>{if e.kind!=std.sys.IoKind.NotFound{fail Stop{why:"that file is not a notebook index, so I left it alone"}}}
+  }
+  let found=Found{rows:[],odd:0}
+  let own=std.sys.Fs.resolve(file) ?? ""
+  let done=try walk(root,"",skip,own,mut found)
+  if done is .Err(e){fail Stop{why:"can't read ${e.path}"}}
+  if !sort_rows(mut found.rows){fail Stop{why:"notes from the same day replace each other in a circle"}}
+  let saved=try std.sys.Fs.write_atomic(file,render(found.rows))
+  if saved is .Err(_){fail Stop{why:"can't save the index"}}
+  let und=0u64
+  for r in found.rows{if r.date==UNDATED{und+=1}}
+  say("${count(found.rows.len())}, $und without a date.\n")
+  if found.odd>0{say("${found.odd} left out, because their names have | or a line break in them.\n")}
+  0
+}
+fn usage()->u8 needs {std.sys.Stdio}{let _=try std.sys.Stdio.write_err_bytes(HELP);2}
+pub fn main() -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+  let args=std.os.args()
+  if args.len()>0 && (args[0]=="-h"||args[0]=="--help"){say(HELP);return 0}
+  if args.is_empty()||args[0].starts_with("--"){return usage()}
+  let root=args[0].clone()
+  let file="$root/$NAME"
+  let skip:Vec<str>=[".git","node_modules"]
+  let i=1u64
+  while i+1<args.len()&&(args[i]=="--index"||args[i]=="--skip"){
+    if args[i]=="--index"{file=args[i+1].clone()}else{skip.push(args[i+1].clone())}
+    i+=2
+  }
+  if i>=args.len(){return usage()}
+  let verb=args[i].clone()
+  let rest:Vec<str>=[]
+  for j in i+1..args.len(){rest.push(args[j].clone())}
+  let ok=if verb=="rebuild"||verb=="check"{rest.is_empty()}else if verb=="search"{!rest.is_empty()}else{verb=="show"&&rest.len()==1}
+  if !ok{return usage()}
+  let st=try std.sys.Fs.stat(std.sys.Fs.resolve(root) ?? root)
+  let is_dir=if st is .Ok(s){s.kind==std.sys.FileKind.Dir}else{false}
+  if !is_dir{std.sys.Stdio.eprintln("notebook: no such folder");return 1}
+  let done=try {if verb=="rebuild"{rebuild(root,file,skip)?}else{query(root,file,verb,rest)?}}
+  match done{
+    .Ok(code)=>{code}
+    .Err(e)=>{std.sys.Stdio.eprintln("notebook: ${e.why}");e.code}
+  }
+}

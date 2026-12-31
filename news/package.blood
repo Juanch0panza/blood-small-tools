@@ -1,0 +1,1 @@
+Package { name: "news", entry: "news.main", toolchain: "0.0.26", caps: [.Env, .Fs, .Random, .Stdio] }

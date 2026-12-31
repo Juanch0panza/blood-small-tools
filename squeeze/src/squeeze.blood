@@ -1,0 +1,229 @@
+namespace squeeze
+// squeeze: make a long log short without losing the errors. It reads stdin, writes stdout, and can do nothing else.
+const CAP: u64 = 268435456
+const CUT: u64 = 2000
+
+// One line of the result. Plain lines are a piece of the cleaned text.
+// more > 0 means "N more like it", left > 0 means "N lines left out".
+struct Item { at: u64, len: u64, lines: u64, bad: bool, more: u64, left: u64 }
+
+fn plain(at: u64, len: u64, bad: bool) -> Item { Item { at: at, len: len, lines: 1, bad: bad, more: 0, left: 0 } }
+fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+fn lower(c: u8) -> u8 { if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c } }
+
+fn word_at(d: [u8], i: u64, w: [u8]) -> bool {
+  if i + w.len > d.len { return false }
+  for k in 0..w.len { if lower(d[i + k]) != w[k] { return false } }
+  true
+}
+pub fn trouble(d: [u8]) -> bool {
+  let i: u64 = 0
+  while i < d.len {
+    let c = lower(d[i])
+    let hit = if c == 'e' { word_at(d, i, "error") || word_at(d, i, "exception") }
+      else if c == 'f' { word_at(d, i, "fail") || word_at(d, i, "fatal") }
+      else if c == 'w' { word_at(d, i, "warn") }
+      else if c == 'p' { word_at(d, i, "panic") }
+      else if c == 't' { word_at(d, i, "traceback") || word_at(d, i, "timed out") }
+      else if c == 'd' { word_at(d, i, "denied") }
+      else if c == 'r' { word_at(d, i, "refused") }
+      else if c == 'n' { word_at(d, i, "not found") }
+      else if c == 'k' { word_at(d, i, "killed") }
+      else if c == 's' { word_at(d, i, "segfault") }
+      else { false }
+    if hit { return true }
+    i += 1
+  }
+  false
+}
+// Same line once every run of digits counts as one #.
+pub fn same_shape(a: [u8], b: [u8]) -> bool {
+  let i: u64 = 0
+  let j: u64 = 0
+  while i < a.len && j < b.len {
+    let da = is_digit(a[i])
+    if da != is_digit(b[j]) { return false }
+    if da {
+      while i < a.len && is_digit(a[i]) { i += 1 }
+      while j < b.len && is_digit(b[j]) { j += 1 }
+    } else {
+      if a[i] != b[j] { return false }
+      i += 1
+      j += 1
+    }
+  }
+  i == a.len && j == b.len
+}
+// Where a terminal code that starts at i (an ESC byte) ends.
+fn code_end(d: [u8], i: u64) -> u64 {
+  let p = i + 1
+  if p >= d.len { return p }
+  let c = d[p]
+  if c == '[' {
+    p += 1
+    while p < d.len && d[p] >= 32u8 && d[p] <= 63u8 { p += 1 }
+    if p < d.len && d[p] >= 64u8 && d[p] <= 126u8 { p += 1 }
+    return p
+  }
+  if c == ']' {
+    p += 1
+    while p < d.len && d[p] != 7u8 && d[p] != 27u8 { p += 1 }
+    if p < d.len && d[p] == 7u8 { return p + 1 }
+    if p + 1 < d.len && d[p] == 27u8 && d[p + 1] == 92u8 { return p + 2 }
+    return p
+  }
+  if c >= 32u8 && c <= 47u8 {
+    while p < d.len && d[p] >= 32u8 && d[p] <= 47u8 { p += 1 }
+    if p < d.len && d[p] >= 48u8 && d[p] <= 126u8 { p += 1 }
+    return p
+  }
+  if c == 27u8 { p } else { p + 1 }
+}
+// Adds one cleaned line to out: no terminal codes, only the last state of a redrawn line, no other control bytes.
+fn clean(line: [u8], mut out: std.bytes.Bytes) {
+  let end = line.len
+  if end > 0 && line[end - 1] == 13u8 { end -= 1 }
+  let start = out.len()
+  let i: u64 = 0
+  let returned = false
+  while i < end {
+    let c = line[i]
+    if c == 27u8 { i = code_end(line[0..end], i); continue }
+    i += 1
+    // A carriage return only wipes the line once something is drawn after it.
+    if c == 13u8 { returned = true; continue }
+    if returned { out.truncate(start); returned = false }
+    if (c < 32u8 && c != 9u8) || c == 127u8 { continue }
+    out.push_byte(c)
+  }
+}
+fn count(mut out: std.bytes.Bytes, n: u64, word: str) {
+  out.push_u64(n)
+  out.push_byte(32u8)
+  out.push_str(word)
+  if n != 1 { out.push_byte('s') }
+}
+// Folds the last `run` items when there are 4 or more of them.
+fn fold(mut items: Vec<Item>, run: u64) {
+  if run < 4 { return }
+  items.truncate(items.len() - (run - 1))
+  items.push(Item { at: 0, len: 0, lines: run - 1, bad: false, more: run - 1, left: 0 })
+}
+pub fn squeeze(data: [u8], most: u64) -> std.bytes.Bytes {
+  let text = std.bytes.Bytes.with_capacity(data.len)
+  let items: Vec<Item> = []
+  let total: u64 = 0
+  let run: u64 = 0
+  let last_at: u64 = 0
+  let last_end: u64 = 0
+  let last_bad = false
+  let p: u64 = 0
+  while p < data.len {
+    let nl = std.bytes.find_byte(data, p, data.len, 10u8)
+    let at = text.len()
+    clean(data[p..nl], mut text)
+    p = nl + 1
+    total += 1
+    let end = text.len()
+    let line = text.view_range(at, end)
+    let bad = trouble(line)
+    let before = text.view_range(last_at, last_end)
+    let same = run > 0 && bad == last_bad && (if bad { before == line } else { same_shape(before, line) })
+    if !same { fold(mut items, run); run = 0 }
+    run += 1
+    items.push(plain(at, end - at, bad))
+    last_at = at
+    last_end = end
+    last_bad = bad
+  }
+  fold(mut items, run)
+
+  let n = items.len()
+  let bads: Vec<u64> = []
+  for i in 0..n { if items[i].bad { bads.push(i) } }
+  let hidden: u64 = 0
+  if n > most {
+    let keep: Vec<bool> = []
+    let head = most / 5
+    let tail = n - most * 2 / 5
+    for i in 0..n { keep.push(i < head || i >= tail) }
+    let first = most / 2
+    for b in 0..bads.len() {
+      // Too many trouble lines for the limit: the first and the last ones matter most.
+      if bads.len() > most && b >= first && b < bads.len() - (most - first) { continue }
+      let i = bads[b]
+      let from = if i > 2 { i - 2 } else { 0 }
+      for k in from..std.num.min(n, i + 3) { if k == i || !items[k].bad { keep[k] = true } }
+    }
+    let short: Vec<Item> = []
+    let gone: u64 = 0
+    for i in 0..n {
+      let it = items[i].clone()
+      if keep[i] {
+        if gone > 0 { short.push(Item { at: 0, len: 0, lines: 0, bad: false, more: 0, left: gone }); gone = 0 }
+        short.push(it)
+      } else {
+        gone += it.lines
+        if it.bad { hidden += 1 }
+      }
+    }
+    items = move short
+  }
+  let out = std.bytes.Bytes.with_capacity(std.num.min(data.len, 1048576) + 256)
+  for it in items {
+    if it.more > 0 { out.push_str("  ... "); out.push_u64(it.more); out.push_str(" more like it") }
+    else if it.left > 0 { out.push_str("  ... "); count(mut out, it.left, "line"); out.push_str(" left out") }
+    else {
+      let line = text.view_range(it.at, it.at + it.len)
+      if line.len > CUT {
+        let cut = CUT
+        while cut > CUT - 3 && line[cut] >= 128u8 && line[cut] <= 191u8 { cut -= 1 }
+        out.push_bytes(line[0..cut])
+        out.push_str(" ... ")
+        out.push_u64(line.len - cut)
+        out.push_str(" bytes cut")
+      } else { out.push_bytes(line) }
+    }
+    out.push_byte(10u8)
+  }
+  let made = out.view_of()
+  let whole = made == data || (made.len == data.len + 1 && made[0..data.len] == data)
+  if whole { out.truncate(data.len); return out }
+  out.push_str("[squeeze: ")
+  count(mut out, total, "line")
+  out.push_str(" in, ")
+  out.push_u64(items.len())
+  out.push_str(" out")
+  if bads.len() > 0 { out.push_str(", "); count(mut out, bads.len(), "trouble line") }
+  if hidden > 0 { out.push_str(", "); out.push_u64(hidden); out.push_str(" of them left out") }
+  out.push_str("]\n")
+  out
+}
+const HELP: str = "squeeze: make a long log short without losing the errors\n  some-command 2>&1 | squeeze [--max LINES]     (LINES is 200 unless you say, 10 or more)\n"
+fn limit(s: str) -> Option<u64> {
+  if s.is_empty() || s.len() > 9 { return .None }
+  for i in 0..s.len() { if !is_digit(s.byte(i)) { return .None } }
+  let n = std.num.parse_u64(s) ?? 0
+  if n < 10 { .None } else { .Some(n) }
+}
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+  let args = std.os.args()
+  let most: u64 = 200
+  let i: u64 = 0
+  while i < args.len() {
+    if args[i] == "-h" || args[i] == "--help" { let _ = try std.sys.Stdio.write_out(HELP); return 0 }
+    if args[i] == "--max" && i + 1 < args.len() {
+      if limit(args[i + 1]) is .Some(n) { most = n; i += 2; continue }
+    }
+    let _ = try std.sys.Stdio.write_err_bytes(HELP)
+    return 2
+  }
+  let got = try std.sys.Stdio.read_all_bytes(CAP)
+  if got is .Ok(data) {
+    let out = squeeze(data, most)
+    let sent = try std.sys.Stdio.write_out_or_broken_pipe(out)
+    return if sent is .Ok(_) { 0 } else { 1 }
+  }
+  std.sys.Stdio.eprintln("squeeze: more than 256 MB, or stdin can't be read")
+  1
+}

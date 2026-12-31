@@ -1,0 +1,284 @@
+namespace news
+// news: what changed in a notes folder since you last looked. It reads the folder and writes one file, the bookmark.
+const HELP: str = "news: what changed in a notes folder since you last looked\n  news NOTES_FOLDER BOOKMARK_FILE [--peek] [--max LINES] [--skip FOLDER_NAME]\n  --peek leaves the bookmark where it is.\n"
+const FIRST: str = "news bookmark 1\n"
+const DAMAGED: str = "the bookmark is damaged"
+
+struct Stop { why: str }
+struct Note { path: str, hash: str, about: str }
+struct Look { notes: Vec<Note>, trouble: Vec<str> }
+
+fn unprintable(c: u32) -> bool {
+  c < 32 || (c >= 127 && c <= 159) || c == 8232 || c == 8233 || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297)
+}
+// Text that is safe to print on one line. Bytes that aren't text are dropped. most = 0 means no limit.
+fn tidy(raw: [u8], most: u64) -> str {
+  let out = std.bytes.Bytes.new()
+  let i: u64 = 0
+  let kept: u64 = 0
+  while i < raw.len && (most == 0 || kept < most) {
+    let c = raw[i]
+    let n: u64 = if c < 128u8 { 1 } else if c >= 194u8 && c <= 223u8 { 2 } else if c >= 224u8 && c <= 239u8 { 3 } else if c >= 240u8 && c <= 244u8 { 4 } else { 0 }
+    if n == 0 || i + n > raw.len { i += 1; continue }
+    let one = try std.text.from_utf8_slice(raw[i..i + n])
+    if one is .Ok(s) {
+      if !unprintable(s.decode_char(0).c) { out.push_str(s); kept += 1 }
+      i += n
+    } else { i += 1 }
+  }
+  out.to_str() ?? ""
+}
+fn shown(path: str) -> str {
+  let flat = path.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+  tidy(flat, 0)
+}
+fn space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 13u8 }
+// Start and end of raw[a..b] without the spaces around it.
+fn trimmed(raw: [u8], a: u64, b: u64) -> (u64, u64) {
+  let lo = a
+  let hi = b
+  while lo < hi && space(raw[lo]) { lo += 1 }
+  while hi > lo && space(raw[hi - 1]) { hi -= 1 }
+  (lo, hi)
+}
+fn starts(d: [u8], w: [u8]) -> bool { d.len >= w.len && d[0..w.len] == w }
+
+// " | title | Status: x | Supersedes: y", from the top of a note.
+pub fn about(data: [u8]) -> str {
+  let head = data[0..std.num.min(data.len, 4000)]
+  let title = ""
+  let titled = false
+  let status = ""
+  let old = ""
+  let at: u64 = 0
+  let row: u64 = 0
+  while at <= head.len {
+    let nl = std.bytes.find_byte(head, at, head.len, 10u8)
+    let (a, b) = trimmed(head, at, nl)
+    at = nl + 1
+    row += 1
+    let line = head[a..b]
+    let skip: u64 = if starts(line, "# ") { 2 } else { 0 }
+    let bare = line[skip..line.len]
+    if row <= 16 {
+      if status.is_empty() && starts(bare, "Status:") { let (x, y) = trimmed(bare, 7, bare.len); status = tidy(bare[x..y], 80) }
+      if old.is_empty() && starts(bare, "Supersedes:") { let (x, y) = trimmed(bare, 11, bare.len); old = tidy(bare[x..y], 80) }
+    }
+    if titled || line.len == 0 || (line.len == 3 && starts(line, "---")) || starts(bare, "Date:") || starts(bare, "Status:") || starts(bare, "Supersedes:") { continue }
+    titled = true
+    if starts(line, "title:") {
+      let (x, y) = trimmed(line, 6, line.len)
+      while x < y && line[x] == 34u8 { x += 1 }
+      while y > x && line[y - 1] == 34u8 { y -= 1 }
+      title = tidy(line[x..y], 80)
+    } else {
+      let x: u64 = 0
+      while x < line.len && line[x] == 35u8 { x += 1 }
+      let (p, q) = trimmed(line, x, line.len)
+      title = tidy(line[p..q], 80)
+    }
+  }
+  let out = ""
+  if !title.is_empty() { out.push(" | "); out.push(title) }
+  if !status.is_empty() { out.push(" | Status: "); out.push(status) }
+  if !old.is_empty() { out.push(" | Supersedes: "); out.push(old) }
+  out
+}
+fn is_note(name: [u8]) -> bool {
+  ends(name, ".md") || ends(name, ".txt")
+}
+fn ends(name: [u8], w: [u8]) -> bool {
+  if name.len < w.len { return false }
+  for i in 0..w.len {
+    let c = name[name.len - w.len + i]
+    if (if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }) != w[i] { return false }
+  }
+  true
+}
+fn walk(root: str, rel: str, skip: Vec<str>, mut found: Look) needs { std.sys.Fs } fails { Stop } {
+  let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+  let got = try std.sys.Fs.list_lossless(dir)
+  if got is .Ok(all) {
+    for e in all.entries {
+      let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+      let full = "$root/$path"
+      if e.kind == std.sys.FileKind.Dir {
+        if !skip.contains(e.name) { walk(root, path, skip, mut found)? }
+      } else if e.kind == std.sys.FileKind.File && is_note(e.name) {
+        let body = try std.sys.Fs.read(full)
+        if body is .Ok(data) {
+          found.notes.push(Note { path: path.clone(), hash: std.enc.hex_32(std.crypto.sha256(data)), about: about(data) })
+        } else { found.trouble.push(path.clone()) }
+      }
+    }
+    for name in all.invalid {
+      // A name that isn't text can't be opened by name here, so say so instead of missing it quietly.
+      if is_note(name) { found.trouble.push(if rel.is_empty() { "(a name that is not text)" } else { "$rel/(a name that is not text)" }) }
+    }
+  } else {
+    if rel.is_empty() { fail Stop { why: "can't read that folder" } }
+    found.trouble.push(rel.clone())
+  }
+}
+fn pack(path: str) -> str { path.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D") }
+fn unpack(s: str) -> str fails { Stop } {
+  let raw: [u8] = s
+  let out = std.bytes.Bytes.new()
+  let i: u64 = 0
+  while i < raw.len {
+    if raw[i] != 37u8 { out.push_byte(raw[i]); i += 1; continue }
+    let left = raw[i..raw.len]
+    out.push_byte(if starts(left, "%25") { 37u8 } else if starts(left, "%0A") { 10u8 } else if starts(left, "%0D") { 13u8 } else { fail Stop { why: DAMAGED } })
+    i += 3
+  }
+  out.to_str() ?? ""
+}
+// None when there is no bookmark yet.
+fn load(file: str) -> Option<Vec<Note>> needs { std.sys.Fs } fails { Stop } {
+  if is_note(file) { fail Stop { why: "pick a bookmark name that doesn't end in .md or .txt" } }
+  let raw: Vec<u8> = []
+  let got = try std.sys.Fs.read(file)
+  match got {
+    .Ok(data) => { raw = data.clone() }
+    .Err(e) => {
+      if e.kind == std.sys.IoKind.NotFound { return .None }
+      fail Stop { why: "can't read the bookmark" }
+    }
+  }
+  if !starts(raw, FIRST) { fail Stop { why: "that file is not a news bookmark, so I left it alone" } }
+  let read = try std.text.from_utf8_slice(raw)
+  if read is .Ok(text) {
+    let lines = text.split("\n")
+    let n = lines.len()
+    if n < 4 || !lines[n - 1].is_empty() || lines[n - 2] != "end" || lines[1] != "${n - 4}" { fail Stop { why: DAMAGED } }
+    let old: Vec<Note> = []
+    for i in 2..n - 2 {
+      let l = lines[i]
+      if l.len() < 66 || l.byte(64) != 32u8 || !std.enc.is_lower_hex(l[0..64]) || l.contains("\r") { fail Stop { why: DAMAGED } }
+      old.push(Note { path: unpack(l[65..l.len()])?, hash: l[0..64].clone(), about: "" })
+    }
+    by_path(mut old)
+    for i in 1..old.len() { if old[i - 1].path == old[i].path { fail Stop { why: DAMAGED } } }
+    return .Some(old)
+  }
+  fail Stop { why: DAMAGED }
+}
+fn path_order(a: Note, b: Note) -> Ordering { std.text.cmp(a.path, b.path) }
+fn by_path(mut v: Vec<Note>) { v.sort_by(path_order) }
+fn save(file: str, notes: Vec<Note>) needs { std.sys.Fs } fails { Stop } {
+  let out = std.bytes.Bytes.new()
+  out.push_str(FIRST)
+  out.push_str("${notes.len()}\n")
+  for n in notes { out.push_str(n.hash); out.push_byte(32u8); out.push_str(pack(n.path)); out.push_byte(10u8) }
+  out.push_str("end\n")
+  let done = try std.sys.Fs.write_atomic(file, out)
+  if done is .Err(_) { fail Stop { why: "can't save the bookmark" } }
+}
+fn count(n: u64) -> str { if n == 1 { "1 note" } else { "$n notes" } }
+fn news(root: str, file: str, peek: bool, most: u64, skip: Vec<str>) -> str needs { std.sys.Fs } fails { Stop } {
+  let st = try std.sys.Fs.list_lossless(root)
+  if st is .Err(e) {
+    if e.kind == std.sys.IoKind.NotFound || e.kind == std.sys.IoKind.NotDir { fail Stop { why: "no such folder" } }
+  }
+  let before = load(file)?
+  let found = Look { notes: [], trouble: [] }
+  walk(root, "", skip, mut found)?
+  by_path(mut found.notes)
+  found.trouble.sort_by(std.text.cmp)
+  let total = count(found.notes.len())
+  let marks: Vec<Note> = found.notes.clone()
+  let out = ""
+  if before is .Some(old) {
+    let was: Map<str, u64> = Map.new()
+    for i in 0..old.len() { was.insert(old[i].path.clone(), i) }
+    let is_now: Set<str> = Set.new()
+    for n in found.notes { is_now.insert(n.path.clone()) }
+    let gone: Vec<Note> = []
+    for n in old {
+      if is_now.contains(n.path) { continue }
+      // What couldn't be read keeps its old mark, so it never looks deleted.
+      let kept = false
+      for t in found.trouble { if n.path == t || n.path.starts_with("$t/") { kept = true; break } }
+      if kept { marks.push(n.clone()) } else { gone.push(n.clone()) }
+    }
+    let fresh: Vec<Note> = []
+    let changed: Vec<Note> = []
+    for n in found.notes {
+      if was.lookup(n.path) is .Some(i) { if old[i].hash != n.hash { changed.push(n.clone()) } } else { fresh.push(n.clone()) }
+    }
+    // Same contents gone from one place and new in another is a move.
+    let waiting: Map<str, Vec<u64>> = Map.new()
+    for i in 0..fresh.len() {
+      let list = waiting.lookup(fresh[i].hash) ?? []
+      list.push(i)
+      waiting.insert(fresh[i].hash.clone(), move list)
+    }
+    let came: Set<u64> = Set.new()
+    let moved: Vec<str> = []
+    let lost: Vec<str> = []
+    for g in gone {
+      let list = waiting.lookup(g.hash) ?? []
+      if list.len() > 0 {
+        let to = list.remove(0) ?? 0
+        waiting.insert(g.hash.clone(), move list)
+        came.insert(to)
+        moved.push("MOVED    ${shown(g.path)} -> ${shown(fresh[to].path)}${fresh[to].about}")
+      } else { lost.push("GONE     ${shown(g.path)}") }
+    }
+    let rows: Vec<str> = []
+    for i in 0..fresh.len() { if !came.contains(i) { rows.push("NEW      ${shown(fresh[i].path)}${fresh[i].about}") } }
+    let news_count = rows.len()
+    for n in changed { rows.push("CHANGED  ${shown(n.path)}${n.about}") }
+    let (m, l) = (moved.len(), lost.len())
+    for r in moved { rows.push(r.clone()) }
+    for r in lost { rows.push(r.clone()) }
+    if rows.is_empty() { out.push("Nothing new in $total.\n") }
+    else {
+      out.push("$news_count new, ${changed.len()} changed, $m moved, $l gone since last time.\n")
+      for i in 0..std.num.min(rows.len(), most) { out.push(rows[i]); out.push("\n") }
+      if rows.len() > most { out.push("... and ${rows.len() - most} more\n") }
+    }
+  } else {
+    out.push("First look: $total. ")
+    out.push(if peek { "Nothing saved, because of --peek.\n" } else { "From now on I'll show what changes.\n" })
+  }
+  let bad = found.trouble.len()
+  if bad > 0 {
+    out.push("$bad could not be read: ")
+    for i in 0..std.num.min(bad, 5) { if i > 0 { out.push(", ") }; out.push(shown(found.trouble[i])) }
+    if bad > 5 { out.push(", ...") }
+    out.push("\n")
+  }
+  if !peek { by_path(mut marks); save(file, marks)? }
+  out
+}
+fn number(s: str) -> Option<u64> {
+  if s.is_empty() || s.len() > 9 { return .None }
+  for i in 0..s.len() { if s.byte(i) < 48u8 || s.byte(i) > 57u8 { return .None } }
+  .Some(std.num.parse_u64(s) ?? 0)
+}
+fn usage() -> u8 needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(HELP); 2 }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+  let args = std.os.args()
+  let names: Vec<str> = []
+  let skip: Vec<str> = [".git", "node_modules"]
+  let peek = false
+  let most: u64 = 50
+  let i: u64 = 0
+  while i < args.len() {
+    let a = args[i].clone()
+    i += 1
+    if a == "-h" || a == "--help" { let _ = try std.sys.Stdio.write_out(HELP); return 0 }
+    if a == "--peek" { peek = true; continue }
+    if a == "--skip" && i < args.len() { skip.push(args[i].clone()); i += 1; continue }
+    if a == "--max" && i < args.len() { if number(args[i]) is .Some(n) { most = n; i += 1; continue } }
+    if a.starts_with("--") || names.len() == 2 { return usage() }
+    names.push(a)
+  }
+  if names.len() != 2 { return usage() }
+  let got = try news(names[0], names[1], peek, most, skip)
+  match got {
+    .Ok(text) => { let _ = try std.sys.Stdio.write_out_or_broken_pipe(text); 0 }
+    .Err(e) => { std.sys.Stdio.eprintln("news: ${e.why}"); 1 }
+  }
+}

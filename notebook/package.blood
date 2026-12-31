@@ -1,0 +1,1 @@
+Package { name: "notebook", entry: "notebook.main", toolchain: "0.0.26", caps: [.Env, .Fs, .Random, .Stdio] }

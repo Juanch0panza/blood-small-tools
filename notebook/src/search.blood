@@ -1,0 +1,207 @@
+namespace notebook
+pub struct IndexRow {number: u64,date:str,source:str,path:str,title:str,hash:str,status:str,supersedes:str,line:str,via:str=""}
+fn safe_path(path:str)->bool{
+  for p in path.split("/") {if p.is_empty() || p=="." || p==".."{return false}}
+  is_note(path)
+}
+// The number in a text of only digits, or 0.
+fn number(s:str)->u64{
+  if s.is_empty()||s.len()>18||!digits(s,0,s.len()){return 0}
+  std.num.parse_u64(s) ?? 0
+}
+fn join_parts(parts:Vec<str>,a:u64,b:u64)->str{
+  let out=""
+  for i in a..b{if i>a{out.push(" | ")};out.push(parts[i])}
+  out
+}
+pub fn parse_entry(line:str)->Option<IndexRow>{
+  let parts=line.split(" | ")
+  if parts.len()<6{return .None}
+  let no=number(parts[0])
+  if no==0 || parts[0].len()<4 || !safe_path(parts[3]){return .None}
+  if parts[2]!="header"&&parts[2]!="path"&&parts[2]!="content"&&parts[2]!="content-month"&&parts[2]!="undated"{return .None}
+  let h=parts.len()
+  while h>5{
+    h-=1
+    if parts[h].len()!=12 || !std.enc.is_lower_hex(parts[h]) {continue}
+    let n=h+1
+    let status=""
+    let supersedes=""
+    if n<parts.len() && parts[n].starts_with("Status: "){
+      status=parts[n][8..parts[n].len()].clone()
+      if status!="current" && status!="superseded" && status!="historical"{continue}
+      n+=1
+    }
+    if n<parts.len()&&parts[n].starts_with("Supersedes: "){
+      let tail=join_parts(parts,n,parts.len());supersedes=tail[12..tail.len()].clone()
+      n=parts.len()
+    }
+    if n!=parts.len(){continue}
+    return .Some(IndexRow{number:no,date:parts[1].clone(),source:parts[2].clone(),path:parts[3].clone(),title:join_parts(parts,4,h),hash:parts[h].clone(),status:move status,supersedes:move supersedes,line:line.clone()})
+  }
+  .None
+}
+pub fn parse_index(text:str)->Option<Vec<IndexRow>>{
+  let lines=text.split("\n")
+  if lines.len()<7 || lines[0]!=TITLE || !lines[lines.len()-1].is_empty(){return .None}
+  let rows:Vec<IndexRow>=[]
+  for i in 6..lines.len()-1{
+    if parse_entry(lines[i]) is .Some(r) {
+      if r.number!=rows.len()+1{return .None}
+      rows.push(r.clone())
+    }else{return .None}
+  }
+  if lines[4]!="Total: ${rows.len()} records"{return .None}
+  .Some(move rows)
+}
+fn normalized(s:str)->str{
+  std.text.lower(s).replace("-"," ").replace("_"," ")
+}
+fn status_rank(s:str)->u64{
+  if s=="current"{3}else if s=="superseded"{0}else if s=="historical"{1}else{2}
+}
+struct Hit{row:IndexRow,quality:u64}
+fn hit_compare(a:Hit,b:Hit)->Ordering{
+  let aa=status_rank(a.row.status);let bb=status_rank(b.row.status)
+  if aa>bb{return .Less};if aa<bb{return .Greater}
+  if a.quality>b.quality{return .Less};if a.quality<b.quality{return .Greater}
+  if a.row.number>b.row.number{return .Less};if a.row.number<b.row.number{return .Greater}
+  .Equal
+}
+pub fn search_rows(rows:Vec<IndexRow>,terms:Vec<str>)->Vec<IndexRow>{
+  let needles:Vec<str>=[]
+  for term in terms {for n in std.text.split_whitespace(normalized(term)){if !n.is_empty(){needles.push(n.clone())}}}
+  let ranked:Vec<Hit>=[]
+  if needles.is_empty(){return []}
+  let phrase=std.text.join(needles," ")
+  for row in rows {
+    let title=normalized(row.title);let path=normalized(row.path)
+    let score=0u64;let matched=true
+    for n in needles {
+      if title.contains(n){score+=3}
+      else if path.contains(n){score+=1}
+      else{matched=false;break}
+    }
+    if matched {
+      if title.contains(phrase){score+=5}
+      ranked.push(Hit{row:row.clone(),quality:score})
+    }
+  }
+  // Follow explicit successor links for matched historical records; never guess a synonym
+  // or silently substitute. Keep the old result and label the linked hit in CLI output.
+  let seen:Set<str>=Set.new()
+  for h in ranked{seen.insert(h.row.path.clone())}
+  let at=0u64
+  while at<ranked.len(){
+    let pred=ranked[at].row.path.clone()
+    at+=1
+    for row in rows {
+      if !row.supersedes.is_empty() && row.supersedes.split("; ").contains(pred) && !seen.contains(row.path){
+        seen.insert(row.path.clone())
+        let linked=row.clone();linked.via=pred.clone()
+        ranked.push(Hit{row:move linked,quality:0})
+      }
+    }
+  }
+  ranked.sort_by(hit_compare)
+  let out:Vec<IndexRow>=[]
+  for h in move ranked {out.push(move h.row)}
+  out
+}
+fn find_path(rows:Vec<IndexRow>,path:str)->Option<IndexRow>{
+  for row in rows {if row.path==path{return .Some(row.clone())}}
+  .None
+}
+pub fn chain_rows(rows:Vec<IndexRow>,chosen:IndexRow)->Vec<str>{
+  let out:Vec<str>=[chosen.line.clone()]
+  let seen:Set<str>=Set.new();seen.insert(chosen.path.clone())
+  let work:Vec<str>=[]
+  if !chosen.supersedes.is_empty(){for p in chosen.supersedes.split("; "){work.push(p.clone())}}
+  let i=0u64
+  while i<work.len(){
+    let p=work[i].clone();i+=1
+    if seen.contains(p){out.push("Goes in a circle: $p");continue}
+    seen.insert(p.clone())
+    if find_path(rows,p) is .Some(old){
+      out.push("Supersedes -> ${old.line}")
+      if !old.supersedes.is_empty(){for q in old.supersedes.split("; "){work.push(q.clone())}}
+    }else{out.push("Not in the index: $p")}
+  }
+  // Walk successors separately, to preserve a historical handle without silently substituting.
+  let forwards:Vec<str>=[chosen.path.clone()]
+  let forward_seen:Set<str>=Set.new();forward_seen.insert(chosen.path.clone())
+  let at=0u64
+  while at<forwards.len(){
+    let path=forwards[at].clone();at+=1
+    for r in rows{
+      if !r.supersedes.is_empty()&&r.supersedes.split("; ").contains(path) && !forward_seen.contains(r.path){
+        forward_seen.insert(r.path.clone());forwards.push(r.path.clone());out.push("Superseded by -> ${r.line}")
+      }
+    }
+  }
+  out
+}
+struct ReadCheck {wrong:str,bytes:Vec<u8>}
+// What's wrong (or nothing) and the note's bytes. A link that leads out of the folder counts as missing.
+fn checked_read(root:str,row:IndexRow)->ReadCheck needs {std.sys.Fs}{
+  let missing=ReadCheck{wrong:"missing",bytes:[]}
+  let resolved=std.sys.Fs.resolve("$root/${row.path}") ?? ""
+  let base=std.sys.Fs.resolve(root) ?? ""
+  if base.is_empty()||!resolved.starts_with(if base=="/"{"/"}else{"$base/"}){return missing}
+  let st=try std.sys.Fs.stat(resolved)
+  let regular=if st is .Ok(s){s.kind==std.sys.FileKind.File}else{false}
+  if !regular{return missing}
+  let data=try std.sys.Fs.read(resolved)
+  if data is .Ok(bytes){
+    let h=std.enc.hex_32(std.crypto.sha256(bytes))
+    if h[0..12]==row.hash{return ReadCheck{wrong:"",bytes:bytes.clone()}}
+    return ReadCheck{wrong:"changed",bytes:[]}
+  }
+  missing
+}
+pub fn query(root:str,index:str,verb:str,args:Vec<str>)->u8 needs {std.sys.Fs,std.sys.Stdio} fails {Stop}{
+  let raw=try std.sys.Fs.read(index)
+  if raw is .Err(_){fail Stop{why:"no index yet. Run rebuild first"}}
+  let bytes:Vec<u8>=if raw is .Ok(b){b.clone()}else{[]}
+  let text=std.text.from_utf8_slice(bytes) ?? ""
+  let parsed=parse_index(text)
+  if parsed.is_none(){fail Stop{why:"the index is damaged. Run rebuild",code:2u8}}
+  let rows=parsed ?? []
+  let out=std.bytes.Bytes.new()
+  if verb=="search" {
+    for row in search_rows(rows,args){
+      out.push_str(row.line)
+      if !row.via.is_empty(){out.push_str(" | Linked via: ");out.push_str(row.via)}
+      out.push_byte(10u8)
+    }
+    say(out)
+    return 0
+  }
+  if verb=="show" {
+    let key=args[0];let choices:Vec<IndexRow>=[]
+    let num=number(key)
+    for row in rows{if (if key.len()==12{row.hash==key}else{num>0&&num==row.number}){choices.push(row.clone())}}
+    if choices.len()!=1{
+      for r in choices{say("${r.line}\n")}
+      fail Stop{why:if choices.is_empty(){"no such note"}else{"more than one note is the same, use its number"},code:2u8}
+    }
+    for line in chain_rows(rows,choices[0]){out.push_str(line);out.push_byte(10u8)}
+    say(out)
+    let record=checked_read(root,choices[0])
+    if !record.wrong.is_empty(){fail Stop{why:"that note is ${record.wrong} since the index was made"}}
+    say("\n--- ${choices[0].path} ---\n")
+    say(record.bytes)
+    return 0
+  }
+  let bad=0u64
+  for row in rows{
+    let got=checked_read(root,row)
+    if !got.wrong.is_empty(){
+      bad+=1
+      let no="";std.text.push_u64_pad_start(mut no,row.number,4,std.text.Char(48))
+      say("$no | ${row.path} | ${got.wrong}\n")
+    }
+  }
+  say("${count(rows.len())} checked, $bad changed or missing.\n")
+  if bad==0{0}else{1}
+}
